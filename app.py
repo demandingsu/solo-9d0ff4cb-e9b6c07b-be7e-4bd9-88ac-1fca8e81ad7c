@@ -46,7 +46,26 @@ CREATE TABLE IF NOT EXISTS seams (
 );
 
 CREATE INDEX IF NOT EXISTS idx_seams_status ON seams(status);
+
+-- Single-row epoch table.  Every successful demo reset starts a new round by
+-- bumping this value; forms carry the round they were rendered for, and every
+-- write transaction rejects forms whose round no longer matches.  The value is
+-- persisted, so a server restart keeps judging against the current round.
+CREATE TABLE IF NOT EXISTS rounds (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    round_id INTEGER NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))
+);
 """
+
+STALE_ROUND_MESSAGE = (
+    "这个页面属于旧一轮演示：数据已被清空并进入新一轮，本次写入已取消。"
+    "请刷新页面后再操作。"
+)
+
+RESET_FAILED_MESSAGE = (
+    "清空演示数据失败，写入已整体回滚；当前轮次的陶片、接缝与表单仍可正常使用。"
+)
 
 
 def create_app(database_path: str | None = None) -> Flask:
@@ -99,10 +118,44 @@ def close_db(_error=None) -> None:
 def init_db() -> None:
     db = get_db()
     db.executescript(SCHEMA)
+    # Existing databases (created before rounds existed) keep their data and
+    # simply start at round 1; a fresh database starts there too.
+    db.execute(
+        "INSERT OR IGNORE INTO rounds (id, round_id) VALUES (1, 1)"
+    )
     db.commit()
 
 
-def load_records(db: sqlite3.Connection) -> tuple[list[dict], list[dict]]:
+def current_round(db: sqlite3.Connection) -> int:
+    """Return the current round id, persisted in the ``rounds`` table."""
+    row = db.execute("SELECT round_id FROM rounds WHERE id = 1").fetchone()
+    return int(row["round_id"])
+
+
+def submitted_round() -> int | None:
+    """Parse the round id embedded in a rendered form (or ``None`` if missing)."""
+    raw = (request.form.get("round_id") or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def round_mismatches(db: sqlite3.Connection) -> bool:
+    """True when the submitted form belongs to a different round than the DB."""
+    return submitted_round() != current_round(db)
+
+
+def load_records(db: sqlite3.Connection) -> tuple[int, list[dict], list[dict]]:
+    """Load round id, fragments and seams from one consistent read snapshot.
+
+    The caller must already own a read transaction; all three reads then see
+    the same committed state, so a reset interleaved with a page load can never
+    produce a page mixing old fragments with new seams.
+    """
+    round_id = current_round(db)
     fragments = [
         dict(row)
         for row in db.execute("SELECT id, label FROM fragments ORDER BY id").fetchall()
@@ -114,7 +167,7 @@ def load_records(db: sqlite3.Connection) -> tuple[list[dict], list[dict]]:
             "FROM seams ORDER BY id"
         ).fetchall()
     ]
-    return fragments, seams
+    return round_id, fragments, seams
 
 
 def validate_label(raw: str | None) -> str:
@@ -130,52 +183,63 @@ def register_routes(app: Flask) -> None:
     @app.get("/")
     def index():
         db = get_db()
-        fragments, seams = load_records(db)
+        # One read transaction covers the round id and every record on the
+        # page, so fragments, seams and ring advice always come from the same
+        # round even when a reset or another write commits concurrently.
+        db.execute("BEGIN")
+        try:
+            round_id, fragments, seams = load_records(db)
 
-        analysis = analyze(fragments, seams)
-        safe_ids = set(analysis["safe_ids"])
-        labels = {f["id"]: f["label"] for f in fragments}
+            analysis = analyze(fragments, seams)
+            safe_ids = set(analysis["safe_ids"])
+            labels = {f["id"]: f["label"] for f in fragments}
 
-        seam_views = []
-        status_counts = {"candidate": 0, "excluded": 0, "glued": 0}
-        for seam in seams:
-            status_counts[seam["status"]] += 1
-            usage = analysis["usage"].get(seam["id"], 0)
-            seam_views.append(
-                {
-                    "id": seam["id"],
-                    "left_id": seam["left_id"],
-                    "right_id": seam["right_id"],
-                    "left_label": labels.get(seam["left_id"], "?"),
-                    "right_label": labels.get(seam["right_id"], "?"),
-                    "status": seam["status"],
-                    "usage": usage,
-                    "supported": usage > 0,
-                    "safe": seam["id"] in safe_ids,
-                    "updated_at": seam["updated_at"],
-                }
+            seam_views = []
+            status_counts = {"candidate": 0, "excluded": 0, "glued": 0}
+            for seam in seams:
+                status_counts[seam["status"]] += 1
+                usage = analysis["usage"].get(seam["id"], 0)
+                seam_views.append(
+                    {
+                        "id": seam["id"],
+                        "left_id": seam["left_id"],
+                        "right_id": seam["right_id"],
+                        "left_label": labels.get(seam["left_id"], "?"),
+                        "right_label": labels.get(seam["right_id"], "?"),
+                        "status": seam["status"],
+                        "usage": usage,
+                        "supported": usage > 0,
+                        "safe": seam["id"] in safe_ids,
+                        "updated_at": seam["updated_at"],
+                    }
+                )
+
+            ring_views = []
+            for sample in analysis["samples"]:
+                ring_views.append(
+                    {
+                        "fragments": [labels.get(fid, "?") for fid in sample["fragments"]],
+                        "seams": sample["seams"],
+                    }
+                )
+
+            recommendation_views = sorted(
+                (
+                    view
+                    for view in seam_views
+                    if view["status"] != "excluded" and view["usage"] > 0
+                ),
+                key=lambda view: (not view["safe"], view["id"]),
             )
-
-        ring_views = []
-        for sample in analysis["samples"]:
-            ring_views.append(
-                {
-                    "fragments": [labels.get(fid, "?") for fid in sample["fragments"]],
-                    "seams": sample["seams"],
-                }
-            )
-
-        recommendation_views = sorted(
-            (
-                view
-                for view in seam_views
-                if view["status"] != "excluded" and view["usage"] > 0
-            ),
-            key=lambda view: (not view["safe"], view["id"]),
-        )
+        except Exception:
+            db.rollback()
+            raise
+        else:
+            db.commit()
 
         return render_template(
             "index.html",
+            round_id=round_id,
             fragments=fragments,
             seams=seams,
             seam_views=seam_views,
@@ -199,10 +263,30 @@ def register_routes(app: Flask) -> None:
             return redirect(url_for("index"))
         db = get_db()
         with mutation_lock:
-            db.execute("DELETE FROM seams")
-            db.execute("DELETE FROM fragments")
-            db.commit()
-        flash("演示数据已清空。", "success")
+            # The wipe and the round bump are one atomic transaction.  Any
+            # failure rolls both back, leaving the current round's records and
+            # forms fully usable.
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
+                db.execute("DELETE FROM seams")
+                db.execute("DELETE FROM fragments")
+                db.execute(
+                    "UPDATE rounds SET round_id = round_id + 1, "
+                    "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime') "
+                    "WHERE id = 1"
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                app.logger.exception("Demo reset failed; transaction rolled back")
+                flash(RESET_FAILED_MESSAGE, "error")
+                return redirect(url_for("index"))
+        new_round = current_round(get_db())
+        flash(f"演示数据已清空，已进入第 {new_round} 轮。", "success")
         return redirect(url_for("index"))
 
     @app.post("/fragments")
@@ -214,15 +298,25 @@ def register_routes(app: Flask) -> None:
             flash(str(exc), "error")
             return redirect(url_for("index") + "#fragments")
         with mutation_lock:
-            count = db.execute("SELECT COUNT(*) FROM fragments").fetchone()[0]
-            if count >= app.config["MAX_FRAGMENTS"]:
-                flash(f"最多只能录入 {app.config['MAX_FRAGMENTS']} 片陶片。", "error")
-                return redirect(url_for("index") + "#fragments")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
+                count = db.execute("SELECT COUNT(*) FROM fragments").fetchone()[0]
+                if count >= app.config["MAX_FRAGMENTS"]:
+                    db.rollback()
+                    flash(f"最多只能录入 {app.config['MAX_FRAGMENTS']} 片陶片。", "error")
+                    return redirect(url_for("index") + "#fragments")
 
-            if not label:
-                label = f"陶片 {count + 1}"
-            db.execute("INSERT INTO fragments (label) VALUES (?)", (label,))
-            db.commit()
+                if not label:
+                    label = f"陶片 {count + 1}"
+                db.execute("INSERT INTO fragments (label) VALUES (?)", (label,))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         flash(f"已录入「{label}」。", "success")
         return redirect(url_for("index") + "#fragments")
 
@@ -238,28 +332,44 @@ def register_routes(app: Flask) -> None:
             return redirect(url_for("index") + "#seams")
 
         with mutation_lock:
-            left = db.execute("SELECT id FROM fragments WHERE id = ?", (left_id,)).fetchone()
-            right = db.execute("SELECT id FROM fragments WHERE id = ?", (right_id,)).fetchone()
-            if left is None or right is None:
-                flash("所选陶片不存在。", "error")
-                return redirect(url_for("index") + "#seams")
-            if left_id == right_id:
-                flash("接缝必须连接两片不同的陶片。", "error")
-                return redirect(url_for("index") + "#seams")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
+                left = db.execute(
+                    "SELECT id FROM fragments WHERE id = ?", (left_id,)
+                ).fetchone()
+                right = db.execute(
+                    "SELECT id FROM fragments WHERE id = ?", (right_id,)
+                ).fetchone()
+                if left is None or right is None:
+                    db.rollback()
+                    flash("所选陶片不存在。", "error")
+                    return redirect(url_for("index") + "#seams")
+                if left_id == right_id:
+                    db.rollback()
+                    flash("接缝必须连接两片不同的陶片。", "error")
+                    return redirect(url_for("index") + "#seams")
 
-            duplicate = db.execute(
-                "SELECT id FROM seams WHERE left_id = ? AND right_id = ?",
-                (left_id, right_id),
-            ).fetchone()
-            if duplicate is not None:
-                flash("这条候选接缝已经登记过了。", "error")
-                return redirect(url_for("index") + "#seams")
+                duplicate = db.execute(
+                    "SELECT id FROM seams WHERE left_id = ? AND right_id = ?",
+                    (left_id, right_id),
+                ).fetchone()
+                if duplicate is not None:
+                    db.rollback()
+                    flash("这条候选接缝已经登记过了。", "error")
+                    return redirect(url_for("index") + "#seams")
 
-            db.execute(
-                "INSERT INTO seams (left_id, right_id, status) VALUES (?, ?, 'candidate')",
-                (left_id, right_id),
-            )
-            db.commit()
+                db.execute(
+                    "INSERT INTO seams (left_id, right_id, status) VALUES (?, ?, 'candidate')",
+                    (left_id, right_id),
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         flash("已登记候选接缝。", "success")
         return redirect(url_for("index") + "#seams")
 
@@ -271,6 +381,10 @@ def register_routes(app: Flask) -> None:
             # from the same snapshot that we are about to modify.
             db.execute("BEGIN IMMEDIATE")
             try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
                 seam = db.execute(
                     "SELECT id, left_id, right_id, status FROM seams WHERE id = ?",
                     (seam_id,),
@@ -288,7 +402,7 @@ def register_routes(app: Flask) -> None:
                     flash("这条接缝已排除，不能登记为已粘；请先撤销排除。", "error")
                     return redirect(url_for("index") + "#seams")
 
-                fragments, seams = load_records(db)
+                _round_id, fragments, seams = load_records(db)
                 verdict = analyze(fragments, seams)
                 if verdict["total"] == 0:
                     db.rollback()
@@ -322,46 +436,69 @@ def register_routes(app: Flask) -> None:
     def exclude_seam(seam_id: int):
         db = get_db()
         with mutation_lock:
-            seam = db.execute(
-                "SELECT id, status FROM seams WHERE id = ?", (seam_id,)
-            ).fetchone()
-            if seam is None:
-                flash("接缝不存在。", "error")
-            elif seam["status"] == "glued":
-                flash("已粘的接缝不能排除。", "error")
-            elif seam["status"] == "excluded":
-                flash("这条接缝已经处于排除状态。", "error")
-            else:
-                db.execute(
-                    "UPDATE seams SET status = 'excluded', "
-                    "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime') "
-                    "WHERE id = ?",
-                    (seam_id,),
-                )
-                db.commit()
-                flash(f"接缝 #{seam_id} 已排除（试合失败）。", "success")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
+                seam = db.execute(
+                    "SELECT id, status FROM seams WHERE id = ?", (seam_id,)
+                ).fetchone()
+                if seam is None:
+                    db.rollback()
+                    flash("接缝不存在。", "error")
+                elif seam["status"] == "glued":
+                    db.rollback()
+                    flash("已粘的接缝不能排除。", "error")
+                elif seam["status"] == "excluded":
+                    db.rollback()
+                    flash("这条接缝已经处于排除状态。", "error")
+                else:
+                    db.execute(
+                        "UPDATE seams SET status = 'excluded', "
+                        "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime') "
+                        "WHERE id = ?",
+                        (seam_id,),
+                    )
+                    db.commit()
+                    flash(f"接缝 #{seam_id} 已排除（试合失败）。", "success")
+            except Exception:
+                db.rollback()
+                raise
         return redirect(url_for("index") + "#seams")
 
     @app.post("/seams/<int:seam_id>/undo-exclude")
     def undo_exclude_seam(seam_id: int):
         db = get_db()
         with mutation_lock:
-            seam = db.execute(
-                "SELECT id, status FROM seams WHERE id = ?", (seam_id,)
-            ).fetchone()
-            if seam is None:
-                flash("接缝不存在。", "error")
-            elif seam["status"] != "excluded":
-                flash("只有已排除的接缝可以撤销排除。", "error")
-            else:
-                db.execute(
-                    "UPDATE seams SET status = 'candidate', "
-                    "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime') "
-                    "WHERE id = ?",
-                    (seam_id,),
-                )
-                db.commit()
-                flash(f"接缝 #{seam_id} 已撤销排除，重新成为候选接缝。", "success")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if round_mismatches(db):
+                    db.rollback()
+                    flash(STALE_ROUND_MESSAGE, "error")
+                    return redirect(url_for("index"))
+                seam = db.execute(
+                    "SELECT id, status FROM seams WHERE id = ?", (seam_id,)
+                ).fetchone()
+                if seam is None:
+                    db.rollback()
+                    flash("接缝不存在。", "error")
+                elif seam["status"] != "excluded":
+                    db.rollback()
+                    flash("只有已排除的接缝可以撤销排除。", "error")
+                else:
+                    db.execute(
+                        "UPDATE seams SET status = 'candidate', "
+                        "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime') "
+                        "WHERE id = ?",
+                        (seam_id,),
+                    )
+                    db.commit()
+                    flash(f"接缝 #{seam_id} 已撤销排除，重新成为候选接缝。", "success")
+            except Exception:
+                db.rollback()
+                raise
         return redirect(url_for("index") + "#seams")
 
 

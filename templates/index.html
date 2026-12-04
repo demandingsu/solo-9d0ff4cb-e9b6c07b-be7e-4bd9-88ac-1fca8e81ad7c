@@ -25,6 +25,10 @@
       <span class="stat-label">整圈拼法</span>
       <strong class="stat-value">{{ analysis.total }}</strong>
     </div>
+    <div class="stat">
+      <span class="stat-label">当前演示轮次</span>
+      <strong class="stat-value">第 {{ round_id }} 轮</strong>
+    </div>
   </div>
 
   {% if analysis.fragment_count == 0 %}
@@ -80,6 +84,7 @@
   {% endif %}
 
   <form method="post" action="{{ url_for('add_fragment') }}" class="inline-form">
+    <input type="hidden" name="round_id" value="{{ round_id }}">
     <label class="field">
       <span>陶片名称（留空则自动编号）</span>
       <input type="text" name="label" maxlength="80" placeholder="例如：口沿残片 A">
@@ -91,7 +96,8 @@
   {% endif %}
   {% if config.DEMO_MODE %}
     <form method="post" action="{{ url_for('reset_records') }}" class="demo-reset">
-      <button type="submit" class="button--small button--exclude">清空演示数据</button>
+      <input type="hidden" name="round_id" value="{{ round_id }}">
+      <button type="submit" class="button--small button--exclude">清空演示数据（进入新一轮）</button>
     </form>
   {% endif %}
 </section>
@@ -104,6 +110,7 @@
 
   {% if fragments | length >= 2 %}
     <form method="post" action="{{ url_for('add_seam') }}" class="inline-form">
+      <input type="hidden" name="round_id" value="{{ round_id }}">
       <label class="field">
         <span>左片</span>
         <select name="left_id" required>
@@ -172,14 +179,17 @@
             <td class="actions">
               {% if seam.status == 'candidate' %}
                 <form method="post" action="{{ url_for('glue_seam', seam_id=seam.id) }}">
+                  <input type="hidden" name="round_id" value="{{ round_id }}">
                   <button type="submit" class="button--small button--glue"
                     {% if not seam.safe %}disabled title="这条缝并非每种拼法都会用到，登记会被退回"{% endif %}>登记已粘</button>
                 </form>
                 <form method="post" action="{{ url_for('exclude_seam', seam_id=seam.id) }}">
+                  <input type="hidden" name="round_id" value="{{ round_id }}">
                   <button type="submit" class="button--small button--exclude">试合失败，排除</button>
                 </form>
               {% elif seam.status == 'excluded' %}
                 <form method="post" action="{{ url_for('undo_exclude_seam', seam_id=seam.id) }}">
+                  <input type="hidden" name="round_id" value="{{ round_id }}">
                   <button type="submit" class="button--small">撤销排除</button>
                 </form>
               {% else %}
@@ -228,6 +238,7 @@
     <li>未粘的缝试合失败可排除，排除后可撤销；已粘的缝不能排除。</li>
     <li>登记已粘时会重新判断；若这条缝已不再可粘，这次登记退回、不改状态。</li>
     <li>排不出整圈时停止发可粘建议；排除与已粘记录照常保留。</li>
+    <li>「清空演示数据」会开启新一轮：旧标签页表单的写入会被退回并提示刷新，同一轮内的多个标签页可并行录入与试拼。</li>
   </ul>
 </section>
 {% endblock %}
