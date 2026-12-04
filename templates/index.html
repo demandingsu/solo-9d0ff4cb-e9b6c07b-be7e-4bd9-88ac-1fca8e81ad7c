@@ -1,0 +1,233 @@
+{% extends "base.html" %}
+{% block title %}陶片接缝拼圈工作台{% endblock %}
+
+{% block content %}
+<section class="summary panel" aria-labelledby="summary-heading">
+  <h2 id="summary-heading">当前判断</h2>
+  <div class="stat-grid">
+    <div class="stat">
+      <span class="stat-label">已录入陶片</span>
+      <strong class="stat-value">{{ analysis.fragment_count }} / {{ max_fragments }}</strong>
+    </div>
+    <div class="stat">
+      <span class="stat-label">候选缝</span>
+      <strong class="stat-value">{{ status_counts.candidate }}</strong>
+    </div>
+    <div class="stat">
+      <span class="stat-label">已粘</span>
+      <strong class="stat-value">{{ status_counts.glued }}</strong>
+    </div>
+    <div class="stat">
+      <span class="stat-label">已排除</span>
+      <strong class="stat-value">{{ status_counts.excluded }}</strong>
+    </div>
+    <div class="stat">
+      <span class="stat-label">整圈拼法</span>
+      <strong class="stat-value">{{ analysis.total }}</strong>
+    </div>
+  </div>
+
+  {% if analysis.fragment_count == 0 %}
+    <p class="notice">还没有陶片。先录入陶片，再按左片、右片登记候选接缝。</p>
+  {% elif analysis.total == 0 %}
+    <p class="notice notice--paused">
+      目前排不出完整整圈：<strong>已暂停可粘建议</strong>。已排除和已粘记录都保留，补登记接缝或撤销排除后判断会自动恢复。
+    </p>
+  {% else %}
+    <p class="notice notice--ok">
+      排出 <strong>{{ analysis.total }}</strong> 种整圈拼法，每一种都用上全部陶片各一次{% if analysis.glued_ids %}，并保留全部 {{ analysis.glued_ids | length }} 条已粘缝{% endif %}。
+      下表列出被至少一种拼法用到的缝；只有<strong>每一种</strong>拼法都会用到的缝才标「可粘」。
+    </p>
+  {% endif %}
+
+  {% if analysis.total > 0 and analysis.safe_ids %}
+    {% set safe_candidates = recommendation_views | selectattr('safe') | selectattr('status', 'equalto', 'candidate') | list %}
+    <div class="recommend">
+      <h3 class="recommend-heading">可以先粘的缝</h3>
+      {% if safe_candidates %}
+        <ul class="recommend-list">
+          {% for seam in safe_candidates %}
+            <li><span class="seam-id">#{{ seam.id }}</span><strong>{{ seam.left_label }}</strong> <span class="arrow">→</span> <strong>{{ seam.right_label }}</strong>
+              <span class="muted">（{{ analysis.total }} / {{ analysis.total }} 种拼法都用到）</span></li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="hint">其余可粘的缝都已经登记为已粘了。</p>
+      {% endif %}
+    </div>
+  {% elif analysis.total > 0 %}
+    <div class="recommend recommend--none">
+      <h3 class="recommend-heading">可以先粘的缝</h3>
+      <p class="hint">没有：每一条候选缝都至少有一种整圈拼法用不到它。可以继续试合，或先排除某些缝把拼法收窄。</p>
+    </div>
+  {% endif %}
+</section>
+
+<section id="fragments" class="panel" aria-labelledby="fragments-heading">
+  <div class="panel-head">
+    <h2 id="fragments-heading">1 · 录入陶片</h2>
+    <p class="hint">最多 {{ max_fragments }} 片；整圈拼法必须用上每一片且各一次。</p>
+  </div>
+
+  {% if fragments %}
+    <ul class="chip-list">
+      {% for fragment in fragments %}
+        <li class="chip"><span class="chip-id">#{{ fragment.id }}</span>{{ fragment.label }}</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">还没有陶片。</p>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('add_fragment') }}" class="inline-form">
+    <label class="field">
+      <span>陶片名称（留空则自动编号）</span>
+      <input type="text" name="label" maxlength="80" placeholder="例如：口沿残片 A">
+    </label>
+    <button type="submit" {% if fragments | length >= max_fragments %}disabled{% endif %}>录入陶片</button>
+  </form>
+  {% if fragments | length >= max_fragments %}
+    <p class="hint warn">已达到 {{ max_fragments }} 片上，不能再录入更多陶片。</p>
+  {% endif %}
+  {% if config.DEMO_MODE %}
+    <form method="post" action="{{ url_for('reset_records') }}" class="demo-reset">
+      <button type="submit" class="button--small button--exclude">清空演示数据</button>
+    </form>
+  {% endif %}
+</section>
+
+<section id="seams" class="panel" aria-labelledby="seams-heading">
+  <div class="panel-head">
+    <h2 id="seams-heading">2 · 接缝登记与判断</h2>
+    <p class="hint">按「左片 → 右片」的方向登记；整圈会沿登记方向首尾闭合成环。</p>
+  </div>
+
+  {% if fragments | length >= 2 %}
+    <form method="post" action="{{ url_for('add_seam') }}" class="inline-form">
+      <label class="field">
+        <span>左片</span>
+        <select name="left_id" required>
+          <option value="">请选择</option>
+          {% for fragment in fragments %}
+            <option value="{{ fragment.id }}">#{{ fragment.id }} {{ fragment.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>右片</span>
+        <select name="right_id" required>
+          <option value="">请选择</option>
+          {% for fragment in fragments %}
+            <option value="{{ fragment.id }}">#{{ fragment.id }} {{ fragment.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">登记候选接缝</button>
+    </form>
+  {% else %}
+    <p class="empty">至少录入两片陶片后才能登记接缝。</p>
+  {% endif %}
+
+  {% if seam_views %}
+    <table class="seam-table">
+      <thead>
+        <tr>
+          <th scope="col">接缝</th>
+          <th scope="col">整圈用到它的次数</th>
+          <th scope="col">判断</th>
+          <th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for seam in seam_views %}
+          <tr class="seam-row seam-row--{{ seam.status }}">
+            <td>
+              <span class="seam-id">#{{ seam.id }}</span>
+              <strong>{{ seam.left_label }}</strong>
+              <span class="arrow">→</span>
+              <strong>{{ seam.right_label }}</strong>
+            </td>
+            <td>
+              {% if seam.status == 'excluded' %}
+                <span class="muted">已排除，未参与判断</span>
+              {% elif seam.usage %}
+                {{ seam.usage }} / {{ analysis.total }} 种拼法
+              {% else %}
+                <span class="muted">0 / {{ analysis.total }} 种拼法</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if seam.status == 'glued' %}
+                <span class="badge badge--glued">已粘</span>
+              {% elif seam.status == 'excluded' %}
+                <span class="badge badge--excluded">已排除</span>
+              {% elif seam.safe %}
+                <span class="badge badge--safe">可粘</span>
+              {% elif seam.supported %}
+                <span class="badge badge--unsafe">有拼法用到，但并非每种</span>
+              {% else %}
+                <span class="badge badge--dead">没有拼法用到</span>
+              {% endif %}
+            </td>
+            <td class="actions">
+              {% if seam.status == 'candidate' %}
+                <form method="post" action="{{ url_for('glue_seam', seam_id=seam.id) }}">
+                  <button type="submit" class="button--small button--glue"
+                    {% if not seam.safe %}disabled title="这条缝并非每种拼法都会用到，登记会被退回"{% endif %}>登记已粘</button>
+                </form>
+                <form method="post" action="{{ url_for('exclude_seam', seam_id=seam.id) }}">
+                  <button type="submit" class="button--small button--exclude">试合失败，排除</button>
+                </form>
+              {% elif seam.status == 'excluded' %}
+                <form method="post" action="{{ url_for('undo_exclude_seam', seam_id=seam.id) }}">
+                  <button type="submit" class="button--small">撤销排除</button>
+                </form>
+              {% else %}
+                <span class="muted">已粘，不可再改</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">还没有接缝；登记候选接缝后这里会给出可粘判断。</p>
+  {% endif %}
+</section>
+
+<section id="rings" class="panel" aria-labelledby="rings-heading">
+  <div class="panel-head">
+    <h2 id="rings-heading">3 · 整圈拼法示例</h2>
+    <p class="hint">最多显示 {{ analysis.samples | length }} 条；可粘判断是对全部 {{ analysis.total }} 种拼法汇总得出的。</p>
+  </div>
+  {% if ring_views %}
+    <ol class="ring-list">
+      {% for ring in ring_views %}
+        <li>
+          <span class="ring-order">
+            {% for label in ring.fragments %}
+              <strong>{{ label }}</strong>{% if not loop.last %}<span class="arrow">→</span>{% endif %}
+            {% endfor %}
+          </span>
+          <span class="ring-seams">接缝：
+            {% for sid in ring.seams %}<span class="seam-id">#{{ sid }}</span>{% if not loop.last %} · {% endif %}{% endfor %}
+          </span>
+        </li>
+      {% endfor %}
+    </ol>
+  {% else %}
+    <p class="empty">还没有能首尾闭合成一圈的接缝序列。</p>
+  {% endif %}
+</section>
+
+<section class="panel panel--muted" aria-labelledby="rules-heading">
+  <h2 id="rules-heading">判断规则</h2>
+  <ul class="rules">
+    <li>整圈拼法要用上每一片陶片各一次，并保留所有已粘的缝。</li>
+    <li>至少有一种整圈拼法用到的缝才会被列出；每一种拼法都会用到的候选缝才标「可粘」。</li>
+    <li>未粘的缝试合失败可排除，排除后可撤销；已粘的缝不能排除。</li>
+    <li>登记已粘时会重新判断；若这条缝已不再可粘，这次登记退回、不改状态。</li>
+    <li>排不出整圈时停止发可粘建议；排除与已粘记录照常保留。</li>
+  </ul>
+</section>
+{% endblock %}

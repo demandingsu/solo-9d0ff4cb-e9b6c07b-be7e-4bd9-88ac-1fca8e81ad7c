@@ -1,0 +1,19 @@
+services:
+  pottery:
+    build: .
+    image: pottery-ring-workbench:local
+    container_name: pottery-ring-workbench
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      DATABASE_PATH: /data/pottery.db
+      DEMO_MODE: "1"
+      # Demo only.  Replaced here so the app does not rely on a default secret.
+      SECRET_KEY: "change-me-for-any-real-use"
+    volumes:
+      - pottery-data:/data
+    restart: unless-stopped
+
+volumes:
+  pottery-data:
